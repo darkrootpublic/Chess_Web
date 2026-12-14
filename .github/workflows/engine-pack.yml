@@ -1,0 +1,157 @@
+name: DarkChess engine pack
+
+# Downloads the Stockfish engine package directly from its real source
+# (pub.dev archive of the `stockfish` package), compiles ONLY libstockfish.so
+# with the Android NDK/CMake (engine + NNUE networks inside the .so, exactly
+# as the old bundled plugin built it), and publishes it — with a manifest.json
+# holding its SHA-256 and size — as assets of a GitHub Release tagged
+# engine-v<N>. The app downloads and verifies that file after install instead
+# of bundling it in the APK. See ENGINE_PACK.md.
+#
+# There is deliberately NO Flutter/APK build in this workflow: the app APK is
+# built once by build-apk.yml. This job only produces the external data file.
+#
+# Run manually: Actions -> "DarkChess engine pack" -> Run workflow.
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Engine pack version (integer; release tag engine-v<version>)"
+        required: true
+        default: "1"
+      stockfish_version:
+        description: "pub.dev stockfish package version to download and build"
+        required: true
+        default: "1.8.1"
+
+# Publishing a release needs write access; no other job gets it.
+permissions:
+  contents: write
+
+concurrency:
+  group: engine-pack
+  cancel-in-progress: false
+
+jobs:
+  pack:
+    name: Download source, build .so, publish engine pack
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download Stockfish package from pub.dev (real source)
+        shell: bash
+        env:
+          STOCKFISH_VERSION: ${{ inputs.stockfish_version }}
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/stockfish-src"
+          curl -fsSL "https://pub.dev/api/archives/stockfish-$STOCKFISH_VERSION.tar.gz" -o "$RUNNER_TEMP/stockfish.tar.gz"
+          tar xzf "$RUNNER_TEMP/stockfish.tar.gz" -C "$RUNNER_TEMP/stockfish-src"
+          test -f "$RUNNER_TEMP/stockfish-src/android/CMakeLists.txt"
+          test -f "$RUNNER_TEMP/stockfish-src/ios/FlutterStockfish/ffi.cpp"
+          echo "Downloaded stockfish $STOCKFISH_VERSION from pub.dev"
+
+      - name: Install Android NDK, CMake and Ninja
+        shell: bash
+        run: |
+          set -euo pipefail
+          sdk="${ANDROID_HOME:-$ANDROID_SDK_ROOT}"
+          [ -n "$sdk" ] || { echo "::error::Android SDK not found on runner"; exit 1; }
+          if ! ls "$sdk"/ndk/*/build/cmake/android.toolchain.cmake >/dev/null 2>&1; then
+            yes | "$sdk/cmdline-tools/latest/bin/sdkmanager" --sdk_root="$sdk" --licenses >/dev/null || true
+            yes | "$sdk/cmdline-tools/latest/bin/sdkmanager" --sdk_root="$sdk" "ndk;27.2.12479018" >/dev/null
+          fi
+          ndk="$(ls -d "$sdk"/ndk/* | sort -V | tail -1)"
+          echo "Using NDK: $ndk"
+          printf 'ANDROID_NDK_HOME=%s\n' "$ndk" >> "$GITHUB_ENV"
+          if ! command -v cmake >/dev/null 2>&1 || ! command -v ninja >/dev/null 2>&1; then
+            sudo apt-get update -qq && sudo apt-get install -y -qq cmake ninja-build
+          fi
+
+      - name: Build libstockfish.so for arm64-v8a and armeabi-v7a (Release)
+        shell: bash
+        run: |
+          set -euo pipefail
+          src="$RUNNER_TEMP/stockfish-src"
+          strip="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-strip"
+          # Same CMakeLists.txt the plugin's Gradle build uses. c++_static makes
+          # the downloaded .so self-contained (no libc++_shared.so to find at
+          # load time from app storage). Its file(DOWNLOAD ...) lines fetch the
+          # NNUE networks that get embedded into the library.
+          # CMake 4 removed compatibility with < 3.5, but the package requires
+          # only 3.4.1 — allow the old minimum explicitly instead of editing
+          # upstream's CMakeLists.txt.
+          # Both ARM ABIs are built (modern phones + old 32-bit phones); there
+          # is deliberately no x86_64/emulator build.
+          for abi in arm64-v8a armeabi-v7a; do
+            build="$RUNNER_TEMP/stockfish-build-$abi"
+            out="$RUNNER_TEMP/stockfish-out-$abi"
+            mkdir -p "$out" dist
+            cmake -S "$src/android" -B "$build" -G Ninja \
+              -DCMAKE_POLICY_VERSION_MINIMUM=3.5 \
+              -DCMAKE_TOOLCHAIN_FILE="$ANDROID_NDK_HOME/build/cmake/android.toolchain.cmake" \
+              -DANDROID_ABI="$abi" \
+              -DANDROID_PLATFORM=android-23 \
+              -DANDROID_STL=c++_static \
+              -DCMAKE_CXX_FLAGS=-std=c++17 \
+              -DCMAKE_BUILD_TYPE=Release \
+              -DCMAKE_LIBRARY_OUTPUT_DIRECTORY="$out"
+            cmake --build "$build" -j"$(nproc)"
+            so="$(find "$out" "$build" -name 'libstockfish.so' -type f | head -1)"
+            [ -n "$so" ] || { echo "::error::libstockfish.so was not produced for $abi"; exit 1; }
+            cp "$so" "dist/libstockfish-$abi.so"
+            if [ -x "$strip" ]; then "$strip" --strip-unneeded "dist/libstockfish-$abi.so"; fi
+            test -s "dist/libstockfish-$abi.so"
+            echo "Built dist/libstockfish-$abi.so"
+          done
+
+      - name: Write manifest for the engine files
+        shell: bash
+        env:
+          VERSION: ${{ inputs.version }}
+        run: |
+          set -euo pipefail
+          entries=""
+          for abi in arm64-v8a armeabi-v7a; do
+            f="dist/libstockfish-$abi.so"
+            test -s "$f"
+            size="$(stat -c%s "$f")"
+            if [ "$size" -lt 1000000 ]; then
+              echo "::error::$f is suspiciously small ($size bytes)"
+              exit 1
+            fi
+            # The FFI bridge exports these symbols; their absence means a wrong file.
+            grep -a -q 'stockfish_main' "$f" || { echo "::error::stockfish_main not found in $f"; exit 1; }
+            grep -a -q 'stockfish_init' "$f" || { echo "::error::stockfish_init not found in $f"; exit 1; }
+            sha="$(sha256sum "$f" | awk '{print $1}')"
+            entry=$(printf '"%s": {"file": "libstockfish-%s.so", "sha256": "%s", "sizeBytes": %s}' "$abi" "$abi" "$sha" "$size")
+            entries="${entries:+$entries, }$entry"
+            echo "- $abi: $f ($size bytes, sha256 $sha)" >> "$GITHUB_STEP_SUMMARY"
+          done
+          printf '{\n  "version": %s,\n  "engines": {%s}\n}\n' "$VERSION" "$entries" > dist/manifest.json
+          cat dist/manifest.json
+          {
+            echo "### Stockfish engine pack v$VERSION"
+            echo "- arm64-v8a + armeabi-v7a (old 32-bit phones); no x86_64/emulator build"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Publish GitHub release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ inputs.version }}
+        run: |
+          set -euo pipefail
+          tag="engine-v$VERSION"
+          if gh release view "$tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "Release $tag exists; replacing its assets."
+            gh release upload "$tag" dist/libstockfish-arm64-v8a.so dist/libstockfish-armeabi-v7a.so dist/manifest.json --repo "$GITHUB_REPOSITORY" --clobber
+          else
+            gh release create "$tag" dist/libstockfish-arm64-v8a.so dist/libstockfish-armeabi-v7a.so dist/manifest.json \
+              --repo "$GITHUB_REPOSITORY" \
+              --title "Stockfish engine pack v$VERSION" \
+              --notes "Downloadable Stockfish engine for DarkChess (arm64-v8a + armeabi-v7a for old 32-bit phones; no x86_64/emulator build), built from the stockfish package downloaded from pub.dev. The app downloads the .so matching your phone's CPU after install and verifies size + SHA-256 from manifest.json before using it."
+          fi
+          echo "Published $tag"

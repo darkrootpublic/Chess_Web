@@ -1,0 +1,155 @@
+name: DarkChess CI and release build
+
+on:
+  push:
+    branches: [main, master]
+  workflow_dispatch:
+    inputs:
+      allow_debug_signing:
+        description: "TEST BUILD ONLY: allow a debug-signed APK (never use for distribution)"
+        type: boolean
+        default: false
+
+# Least privilege: the workflow only needs to read the repository.
+permissions:
+  contents: read
+
+concurrency:
+  group: darkchess-${{ github.ref }}
+  cancel-in-progress: true
+
+# NOTE: third-party actions are pinned to major release tags. For maximum supply-chain safety replace each tag with
+# the full commit SHA of the release you trust (see SECURITY_AUDIT.md, "Pin actions to SHAs").
+jobs:
+  build:
+    name: Build APK
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    env:
+      ALLOW_DEBUG: ${{ github.event_name == 'workflow_dispatch' && inputs.allow_debug_signing == true }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Require all production secrets
+        shell: bash
+        env:
+          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          missing=""
+          # Firebase needs no secrets (its config is in lib/firebase_options.dart).
+          # The Google web client ID is read from firebase/google-services.json in the build step.
+          if [ "$ALLOW_DEBUG" != "true" ]; then
+            for v in KEYSTORE_BASE64 KEYSTORE_PASSWORD KEY_ALIAS KEY_PASSWORD; do
+              [ -n "${!v}" ] || missing="$missing $v"
+            done
+          fi
+          if [ -n "$missing" ]; then
+            echo "::error::Missing GitHub Actions secrets:$missing. A production build must be signed with your release key; refusing to continue."
+            exit 1
+          fi
+
+      - uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          cache: true
+
+      - name: Generate Android project when missing
+        run: |
+          if [ ! -f android/gradlew ] || [ ! -f android/gradle/wrapper/gradle-wrapper.properties ]; then
+            rm -rf android
+            flutter create --platforms=android --org com.darkroot --project-name darkchess .
+          fi
+          test -f android/gradlew
+          chmod +x android/gradlew
+
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: '17'
+          cache: gradle
+          cache-dependency-path: android/gradle/wrapper/gradle-wrapper.properties
+
+      - name: Configure release signing
+        shell: bash
+        env:
+          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          if [ -n "$KEYSTORE_BASE64" ]; then
+            mkdir -p android/app
+            printf '%s' "$KEYSTORE_BASE64" | base64 --decode > android/app/release.jks
+            test -s android/app/release.jks
+            {
+              echo "storePassword=$KEYSTORE_PASSWORD"
+              echo "keyPassword=$KEY_PASSWORD"
+              echo "keyAlias=$KEY_ALIAS"
+              echo "storeFile=release.jks"
+            } > android/key.properties
+            keytool -list -keystore android/app/release.jks -storepass "$KEYSTORE_PASSWORD" -alias "$KEY_ALIAS" >/dev/null
+            echo "Release keystore decoded and verified."
+          fi
+
+      - name: Configure Android app
+        env:
+          REQUIRE_RELEASE_SIGNING: ${{ env.ALLOW_DEBUG == 'true' && '0' || '1' }}
+        run: python3 tools/patch_android.py .
+
+      - name: Resolve dependencies
+        run: flutter pub get
+
+      - name: Build release APKs
+        shell: bash
+        run: |
+          set -euo pipefail
+          # The web OAuth client ID is already in the committed Firebase config. Derive it here so the
+          # Google button can never be disabled by a missing/empty Actions secret.
+          GOOGLE_WEB_CLIENT_ID="$(python3 -c "import json; d=json.load(open('firebase/google-services.json')); print(next(c['client_id'] for c in d['client'][0]['oauth_client'] if c['client_type'] == 3))")"
+          [ -n "$GOOGLE_WEB_CLIENT_ID" ] || { echo "::error::No web OAuth client in firebase/google-services.json; Google sign-in cannot work"; exit 1; }
+          echo "Using Google web client ID from firebase/google-services.json"
+          # Stockfish is no longer bundled in the APK (it dominated the size):
+          # the engine is downloaded after install. See ENGINE_PACK.md and the
+          # separate "engine-pack" workflow that builds/publishes it.
+          # Old-phone support without emulator builds: ship arm64-v8a (modern
+          # phones) and armeabi-v7a (old 32-bit ARM phones, Android 6+) APKs
+          # only — no x86_64/emulator APK. Gradle abiFilters + packaging
+          # excludes (patch_android.py) keep x86_64 libraries out, and the
+          # engine pack is published for both ARM ABIs (see ENGINE_PACK.md).
+          flutter build apk --release --target-platform=android-arm64 \
+            --dart-define=GOOGLE_WEB_CLIENT_ID="$GOOGLE_WEB_CLIENT_ID"
+          mv build/app/outputs/flutter-apk/app-release.apk build/app/outputs/flutter-apk/app-arm64-v8a-release.apk
+          flutter build apk --release --target-platform=android-arm \
+            --dart-define=GOOGLE_WEB_CLIENT_ID="$GOOGLE_WEB_CLIENT_ID"
+          mv build/app/outputs/flutter-apk/app-release.apk build/app/outputs/flutter-apk/app-armeabi-v7a-release.apk
+          ls -lh build/app/outputs/flutter-apk/
+          test -n "$(find build/app/outputs/flutter-apk -maxdepth 1 -type f -name '*.apk' -print -quit)"
+
+      - name: Verify APK signatures
+        shell: bash
+        run: |
+          set -euo pipefail
+          APKSIGNER="$(find "${ANDROID_HOME:-$ANDROID_SDK_ROOT}/build-tools" -name apksigner -type f | sort | tail -1)"
+          test -x "$APKSIGNER"
+          for apk in build/app/outputs/flutter-apk/*.apk; do
+            echo "== $apk"
+            "$APKSIGNER" verify --verbose --print-certs "$apk" | tee /tmp/cert.txt
+            grep -q "Verified using v2 scheme (APK Signature Scheme v2): true" /tmp/cert.txt || { echo "::error::$apk is not v2-signed"; exit 1; }
+            if [ "$ALLOW_DEBUG" != "true" ] && grep -qi "CN=Android Debug" /tmp/cert.txt; then
+              echo "::error::$apk is signed with the Android DEBUG key. Refusing."; exit 1
+            fi
+            grep -E "SHA-(1|256) digest" /tmp/cert.txt | head -2
+          done
+
+      - name: Upload APKs
+        uses: actions/upload-artifact@v4
+        with:
+          name: DarkChess-APK${{ env.ALLOW_DEBUG == 'true' && '-DEBUG-SIGNED-TEST-ONLY' || '' }}
+          path: build/app/outputs/flutter-apk/app-*.apk
+          if-no-files-found: error
+          retention-days: 14

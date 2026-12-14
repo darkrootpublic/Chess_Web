@@ -1,0 +1,96 @@
+name: darkchess
+description: DarkChess - offline chess vs Dark Chess AI, move analysis, Firebase multiplayer and tournaments.
+publish_to: "none"
+version: 3.1.0+3100
+
+environment:
+  sdk: ">=3.3.0 <4.0.0"
+
+dependencies:
+  flutter:
+    sdk: flutter
+  provider: ^6.1.2
+  shared_preferences: ^2.2.3
+  flutter_svg: ^2.0.10+1
+  vector_graphics: any
+  audioplayers: ^6.0.0
+  # Stockfish is no longer bundled (it dominated the APK size): the engine is
+  # downloaded after install from GitHub Releases — see ENGINE_PACK.md.
+  ffi: ^2.1.0
+  path_provider: ^2.1.0
+  crypto: ^3.0.0
+  google_sign_in: ^6.2.1
+  firebase_core: ^5.0.0
+  firebase_auth: ^7.0.0
+  cloud_firestore: ^7.0.0
+  firebase_database: ^13.0.0
+  # Local notifications (tournament / match start). Pinned: the 17.x API is the one lib/services/notification_service.dart uses.
+  flutter_local_notifications: 17.2.4
+  timezone: ^0.9.4
+
+dev_dependencies:
+  flutter_test:
+    sdk: flutter
+
+flutter:
+  uses-material-design: true
+  assets:
+    - assets/sounds/
+    - assets/images/
+    - assets/data/
+    - assets/reel/
+    - assets/character/kindred/
+    - assets/pieces/alpha/
+    - assets/pieces/anarcandy/
+    - assets/pieces/caliente/
+    - assets/pieces/california/
+    - assets/pieces/cardinal/
+    - assets/pieces/cburnett/
+    - assets/pieces/celtic/
+    - assets/pieces/chess7/
+    - assets/pieces/chessnut/
+    - assets/pieces/companion/
+    - assets/pieces/cooke/
+    - assets/pieces/dubrovny/
+    - assets/pieces/fantasy/
+    - assets/pieces/firi/
+    - assets/pieces/fresca/
+    - assets/pieces/gioco/
+    - assets/pieces/governor/
+    - assets/pieces/horsey/
+    - assets/pieces/icpieces/
+    - assets/pieces/merida/
+    - assets/pieces/pixel/
+    - assets/pieces/spatial/
+    - assets/pieces/staunty/
+  fonts:
+    - family: Anton
+      fonts:
+        - asset: assets/fonts/Anton-Regular.ttf
+    - family: ArchivoBlack
+      fonts:
+        - asset: assets/fonts/ArchivoBlack-Regular.ttf
+    - family: Poppins
+      fonts:
+        - asset: assets/fonts/Poppins-Medium.ttf
+          weight: 500
+        - asset: assets/fonts/Poppins-Bold.ttf
+          weight: 700
+    - family: InterReel
+      fonts:
+        - asset: assets/fonts/Inter-Medium.otf
+          weight: 500
+        - asset: assets/fonts/Inter-Bold.otf
+          weight: 700
+        - asset: assets/fonts/Inter-ExtraBold.otf
+          weight: 800
+    - family: CrimsonText
+      fonts:
+        - asset: assets/fonts/CrimsonText-Regular.ttf
+        - asset: assets/fonts/CrimsonText-Bold.ttf
+          weight: 700
+        - asset: assets/fonts/CrimsonText-Italic.ttf
+          style: italic
+    - family: AnonymousPro
+      fonts:
+        - asset: assets/fonts/AnonymousPro-Regular.ttf
